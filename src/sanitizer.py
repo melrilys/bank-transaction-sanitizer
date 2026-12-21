@@ -1,74 +1,126 @@
 import csv
 import os
+from collections import Counter
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 
-RAW_DATA = [
-    {"tx_id": "TX1001", "date": "2026-09-21", "user": "Lori James", "amount": "1500.50", "currency": "brl"},
-    {"tx_id": "TX1002", "date": "2026-09-21", "user": "John Doe", "amount": " -250.00 ", "currency": "USD"},
-    {"tx_id": "TX1001", "date": "2026-09-21", "user": "Lori James", "amount": "1500.50", "currency": "BRL"},
-    {"tx_id": "TX1003", "date": "ERROR", "user": "Alice Smith", "amount": "5000.00", "currency": "EUR"},
-    {"tx_id": "TX1004", "date": "2026-09-20", "user": "Bob Johnson", "amount": "0.00", "currency": "BRL"},
-    {"tx_id": "TX1008", "date": "2026-09-21", "user": "Candance Bennet", "amount": "1500.50", "currency": "BRL"},
-    {"tx_id": "TX1009", "date": "2026-09-21", "user": "Stefan Smith", "amount": " -790.00 ", "currency": "USD"},
-    {"tx_id": "TX1010", "date": "2026-09-21", "user": "Diana Z.s", "amount": "5500.50", "currency": "BRL"},
-    {"tx_id": "TX1007", "date": "ERROR", "user": "Gregory Lewis", "amount": "9990.00", "currency": "EUR"},
-    {"tx_id": "TX1005", "date": "2026-09-20", "user": "Marina Johnson", "amount": "9.00", "currency": "BRL"},
-]
+VALID_CURRENCIES = {"BRL", "USD", "EUR"}
+CLEAN_FIELDS = ["tx_id", "date", "user", "amount", "currency"]
+REJECTED_FIELDS = CLEAN_FIELDS + ["reason"]
 
 
-def normalize_date(date_str):
+def load_transactions(path):
+    """Read raw transactions from a CSV file."""
+    with open(path, mode="r", newline="", encoding="utf-8") as file:
+        return list(csv.DictReader(file))
+
+
+def parse_date(value):
+    """Return the date as YYYY-MM-DD, or None if it is not a valid date."""
     try:
-        datetime.strptime(date_str.strip(), "%Y-%m-%d")
-        return date_str.strip()
-    except (ValueError, AttributeError):
-        return datetime.now().strftime("%Y-%m-%d")
+        parsed = datetime.strptime(str(value or "").strip(), "%Y-%m-%d")
+    except ValueError:
+        return None
+    return parsed.strftime("%Y-%m-%d")
+
+
+def parse_amount(value):
+    """Return the amount as a Decimal with 2 places, or None if invalid."""
+    try:
+        amount = Decimal(str(value or "").strip()).quantize(Decimal("0.01"))
+    except InvalidOperation:
+        return None
+    if not amount.is_finite():
+        return None
+    return amount
 
 
 def clean_transactions(data):
+    """Validate and normalize transactions.
+
+    Returns (cleaned, rejected). Each rejected record keeps its original
+    fields plus a "reason". The input records are never modified.
+    """
     seen_ids = set()
-    cleaned_list = []
+    cleaned = []
+    rejected = []
 
     for tx in data:
-        tx_id = tx.get("tx_id", "").strip()
-        if not tx_id or tx_id in seen_ids:
-            continue
+        tx_id = (tx.get("tx_id") or "").strip()
+        user = " ".join((tx.get("user") or "").split()).title()
+        currency = (tx.get("currency") or "").strip().upper()
+        date = parse_date(tx.get("date"))
+        amount = parse_amount(tx.get("amount"))
 
-        try:
-            tx_amount = round(float(str(tx.get("amount", "")).strip()), 2)
-            if tx_amount <= 0:
-                continue
-        except ValueError:
-            continue
+        reason = None
+        if not tx_id:
+            reason = "missing_id"
+        elif tx_id in seen_ids:
+            reason = "duplicate"
+        elif amount is None or amount <= 0:
+            reason = "invalid_amount"
+        elif date is None:
+            reason = "invalid_date"
+        elif currency not in VALID_CURRENCIES:
+            reason = "invalid_currency"
+        elif not user:
+            reason = "missing_user"
 
-        cleaned_tx = {
-            "tx_id": tx_id,
-            "date": normalize_date(tx.get("date")),
-            "user": str(tx.get("user", "")).strip().title(),
-            "amount": tx_amount,
-            "currency": str(tx.get("currency", "")).strip().upper(),
-        }
+        if reason:
+            rejected.append({**tx, "reason": reason})
+            continue
 
         seen_ids.add(tx_id)
-        cleaned_list.append(cleaned_tx)
+        cleaned.append(
+            {
+                "tx_id": tx_id,
+                "date": date,
+                "user": user,
+                "amount": amount,
+                "currency": currency,
+            }
+        )
 
-    return cleaned_list
+    return cleaned, rejected
 
 
-def export_to_csv(records, output_path="data/cleaned_transactions.csv"):
-    if not records:
-        return
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    fieldnames = ["tx_id", "date", "user", "amount", "currency"]
+def export_to_csv(records, output_path, fieldnames):
+    """Write records to a CSV file (header only if there are no records)."""
+    folder = os.path.dirname(output_path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
     with open(output_path, mode="w", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, fieldnames=fieldnames)
+        writer = csv.DictWriter(file, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(records)
 
 
+def summarize_rejections(rejected):
+    """Count rejected records by reason."""
+    return Counter(item["reason"] for item in rejected)
+
+
 if __name__ == "__main__":
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    raw_path = os.path.join(root, "data", "raw_transactions.csv")
+    clean_path = os.path.join(root, "data", "cleaned_transactions.csv")
+    rejected_path = os.path.join(root, "data", "rejected_transactions.csv")
+
     print("Running Banking Transaction Sanitizer...")
-    clean_data = clean_transactions(RAW_DATA)
-    export_to_csv(clean_data)
+    raw_data = load_transactions(raw_path)
+    clean_data, rejected_data = clean_transactions(raw_data)
+
+    export_to_csv(clean_data, clean_path, CLEAN_FIELDS)
+    export_to_csv(rejected_data, rejected_path, REJECTED_FIELDS)
+
     for item in clean_data:
-        print(f"Approved: {item['tx_id']} | {item['date']} | {item['user']} | {item['currency']} {item['amount']:.2f}")
-    print(f"\nExported {len(clean_data)} valid records to data/cleaned_transactions.csv")
+        print(
+            f"Approved: {item['tx_id']} | {item['date']} | {item['user']} | "
+            f"{item['currency']} {item['amount']}"
+        )
+
+    print(f"\nProcessed {len(raw_data)} records")
+    print(f"Valid: {len(clean_data)} -> data/cleaned_transactions.csv")
+    print(f"Rejected: {len(rejected_data)} -> data/rejected_transactions.csv")
+    for reason, count in sorted(summarize_rejections(rejected_data).items()):
+        print(f"  - {reason}: {count}")
