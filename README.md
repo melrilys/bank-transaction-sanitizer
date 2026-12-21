@@ -1,4 +1,5 @@
 # Bank Transaction Sanitizer
+
 Python ETL script that validates, deduplicates, and standardizes raw banking transaction records. Valid records go to one CSV and rejected records go to another one, each with the reason it was rejected.
 
 > All data in this repository is fictional.
